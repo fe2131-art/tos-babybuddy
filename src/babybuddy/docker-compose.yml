@@ -1,0 +1,343 @@
+# ============================================================
+# Baby Buddy 2.11.0 for TOS 7 (#1126)
+# - Upstream: https://github.com/babybuddy/babybuddy
+#   (BSD-2-Clause, see upstream-LICENSE.txt).
+#   Image definition: https://github.com/linuxserver/docker-babybuddy
+#   (GPL-3.0-only; OCI label 2.11.0-ls266, maintainer aptalca).
+# - Image: linuxserver/babybuddy:2.11.0 on Docker Hub.
+#   Measured via the Hub + registry APIs on 2026-12-29: amd64
+#   129,410,861 B
+#   sha256:8ef5c174724e924198cfffb610b30d408efc4152610d4d7bf07d88ac2d4bde0e,
+#   arm64 129,539,990 B
+#   sha256:84d5c80613840da73de833205d63b61280311ee19d605eaa85ab6b898ad901f4;
+#   manifest index sha256:0797c5d21e353813c3dbfad0c26ac9ceac38684b5c4e35e732205fb20b7f3418.
+#   The version tag 2.11.0 is pinned; latest is prohibited.
+#   The official babybuddy/babybuddy image has no versioned
+#   tags, so linuxserver is the de-facto publisher (Deluge
+#   precedent). The image pins upstream v2.11.0 at build time
+#   (BABYBUDDY_VERSION=v2.11.0); there is no runtime download.
+# - License: BSD-2-Clause per the upstream repo SPDX and the
+#   v2.11.0 tag LICENSE.txt (sha256 f0dcf391...).
+# - Single container, one published port: nginx on 8000 inside,
+#   19741 on the NAS. The image also exposes 80 and 443, but
+#   those are the same nginx server over plain HTTP and
+#   self-signed HTTPS, so they are not published and nothing
+#   listens there from outside. Gunicorn listens on
+#   127.0.0.1:3000 only.
+# - Data: SQLite (data/db.sqlite3), uploads (media/), the
+#   Django secret key (.secretkey), the admin password
+#   (admin-password.txt, 600), nginx config and logs all live
+#   under the app data folder (CONFIG_DIR). The stock s6 init
+#   symlinks /config/data and /config/media into the web root;
+#   as uid 1000 the image web root (root-owned) cannot take
+#   symlinks, so the bridge copies the whole web root into
+#   the app data folder (CONFIG_DIR/www-root) and points the
+#   symlinks at the copy. See research/terramaster-apps-1126.md
+#   section 4.
+# - Non-root: the stock entrypoint is s6-overlay /init. The
+#   image has no LSIO nonroot_supported declaration, and the
+#   tmpfs /run mount the official non-root mode needs is
+#   unproven in TOS compose, so this package uses an inline
+#   entrypoint that bypasses /init entirely and runs nginx +
+#   gunicorn directly (same bridge pattern as Deluge #1013,
+#   calibre-web #1112, Grav #1120 and Heimdall #1122,
+#   boot-checked): CONFIG_DIR probe (D18 live-dir fallback)
+#   -> copy the web root once per image version -> prepare
+#   nginx configs -> generate a secret key if missing ->
+#   migrate + createcachetable -> replace the default
+#   admin/admin password with a random one on first boot
+#   (fail-closed) -> start gunicorn in the background, wait
+#   for 127.0.0.1:3000, exec nginx in the foreground. The app
+#   itself then runs as uid 1000. No capabilities are added,
+#   no privileged, no host network.
+# - Secrets (F10): no literal secret is baked into this file.
+#   The first admin account (admin) is created by upstream
+#   migrate with the well-known password admin/admin; the
+#   bridge replaces it with a random 20-character password
+#   stored in admin-password.txt (600) in the app data, and
+#   exits instead of serving if the replacement fails. A
+#   user-changed password is never touched on restart.
+#   Change the password after the first login.
+# - Ports (F8): only 8000 is published. 80 and 443 listen in
+#   the stock site config with a self-signed certificate,
+#   but they are not published. Disclosed in all 26 langs.
+# - External connections (C8, verified true against upstream
+#   2.11.0 source): no telemetry, no automatic update checks,
+#   no external service by default. The database is SQLite in
+#   the app data folder. External databases, S3 storage and
+#   Home Assistant integration exist only as opt-in settings
+#   and are not configured here. Docker Mods are not used.
+#   The s6 cron (logrotate) is not installed: the bridge runs
+#   no cron, so logs in the app data are not rotated (same
+#   class of loss as Deluge's GeoIP cron).
+# - /tmp is intentionally NOT bind-mounted: nginx temp paths,
+#   gunicorn worker temp dir fallback and the D18 live dir
+#   live in the container /tmp, which must stay writable for
+#   the runtime user.
+# ============================================================
+version: "3.8"
+
+services:
+  __APP_ID__:
+    image: linuxserver/babybuddy:2.11.0
+    container_name: __APP_ID__
+    restart: unless-stopped
+    user: "1000:1000"
+    environment:
+      - TZ=UTC
+      - LSIO_NON_ROOT_USER=1
+    volumes:
+      - /Volume1/DockerAppData/__APP_ID__/config:/config
+    ports:
+      - "19741:8000"
+    # Inline entrypoint (boot-checked runtime text, see
+    # research/terramaster-apps-1126.md section 4). Runs as
+    # uid 1000. Replaces the stock s6 /init, which needs /run
+    # writable by the container user and root for its chown
+    # steps (lsiown) and its s6-setuidgid calls. In this block,
+    # $$ is a literal dollar (TOS interpolation).
+    # LSIO_NON_ROOT_USER=1 above is inert in the bypass (no
+    # s6 script runs) and is kept only for parity with the
+    # Option A shape, as in Deluge #1013 and Grav #1120.
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        #!/bin/sh
+        # Baby Buddy 2.11.0 inline entrypoint.
+        # Mirrors the stock order (init-folders, init-nginx,
+        # init-babybuddy-config, then svc-nginx + svc-babybuddy)
+        # minus the root-only steps (lsiown chown,
+        # s6-setuidgid abc, cron install, Docker Mods).
+        # WRAPPER-BEGIN
+        set -eu
+        export HOME=/tmp
+        export TMPDIR=/tmp
+        export TZ=UTC
+        export BABYBUDDY_PORT="$${BABYBUDDY_PORT:-8000}"
+        export GUNICORN_PORT="$${GUNICORN_PORT:-3000}"
+        # CONFIG_DIR probe: the review lab creates appdata
+        # root-owned (D18 pattern), so fall back to a live dir
+        # under /tmp when /config is not writable. On a normal
+        # install /config is used.
+        if touch /config/.wprobe 2>/dev/null; then
+          rm -f /config/.wprobe
+          CONFIG_DIR=/config
+        else
+          CONFIG_DIR=/tmp/babybuddy-live
+          mkdir -p "$$CONFIG_DIR"
+          echo "WARNING: /config is not writable; using live dir $$CONFIG_DIR (data will NOT persist)" >&2
+          # Take in readable existing data first, so an upgrade
+          # keeps its database, uploads, secret key and admin
+          # password. Files only, never directories (cp -a
+          # copies the source dir mode too, so a 555 source
+          # would make the live dir read-only).
+          take_in_dir() {
+            _src="$$1"
+            _dst="$$2"
+            if [ -d "$$_src" ]; then
+              mkdir -p "$$_dst"
+              if [ -r "$$_src" ]; then
+                (cd "$$_src" && find . -type f | while read -r _f; do
+                  if [ -r "$$_f" ]; then
+                    mkdir -p "$$_dst/$$(dirname "$$_f")"
+                    cp -a "$$_f" "$$_dst/$$_f" || echo "WARNING: could not take in $$_src/$$_f" >&2
+                  fi
+                done) || true
+              else
+                echo "WARNING: $$_src exists but is not readable; starting with an empty $$(basename "$$_src")" >&2
+              fi
+            fi
+          }
+          take_in_dir /config/data "$$CONFIG_DIR/data"
+          take_in_dir /config/media "$$CONFIG_DIR/media"
+          for _f in .secretkey admin-password.txt; do
+            if [ -r "/config/$$_f" ] && [ ! -e "$$CONFIG_DIR/$$_f" ]; then
+              cp -a "/config/$$_f" "$$CONFIG_DIR/$$_f" || echo "WARNING: could not take in /config/$$_f" >&2
+            fi
+          done
+          chmod -R u+w "$$CONFIG_DIR"
+        fi
+        export CONFIG_DIR
+        WWW_ROOT="$$CONFIG_DIR/www-root"
+        export WWW_ROOT
+        VERSION_FILE="$$WWW_ROOT/.tos-image-version"
+        # Copy the web root once per image version. The copy is
+        # owned by uid 1000, so Baby Buddy can write data/ and
+        # media/ (via the symlinks below) in place. The image
+        # web root itself is root-owned and cannot take
+        # symlinks as uid 1000, so the stock symlink approach
+        # is not usable here. The database and uploads live in
+        # CONFIG_DIR, so re-copying the web root loses nothing.
+        if [ -f "$$VERSION_FILE" ] && [ "$$(cat "$$VERSION_FILE")" = "2.11.0-ls266" ]; then
+          echo "reusing www-root 2.11.0-ls266"
+        else
+          rm -rf "$$WWW_ROOT"
+          mkdir -p "$$WWW_ROOT"
+          cp -a /app/www/public/. "$$WWW_ROOT/"
+          chmod -R u+w "$$WWW_ROOT"
+          printf '2.11.0-ls266' > "$$VERSION_FILE"
+        fi
+        # Point data/ and media/ at CONFIG_DIR (stock
+        # init-babybuddy-config layout). Runs on every boot,
+        # not just on copy, so the reusing path keeps working.
+        mkdir -p "$$CONFIG_DIR/data" "$$CONFIG_DIR/media"
+        rm -rf "$$WWW_ROOT/data" "$$WWW_ROOT/media"
+        ln -s "$$CONFIG_DIR/data" "$$WWW_ROOT/data"
+        ln -s "$$CONFIG_DIR/media" "$$WWW_ROOT/media"
+        # nginx config dirs (stock init-folders, minus
+        # /config/www which the copy replaces).
+        mkdir -p "$$CONFIG_DIR/nginx/site-confs" "$$CONFIG_DIR/log/nginx"
+        # Copy the sample nginx.conf when missing (stock
+        # init-nginx), then rewrite its absolute /config/
+        # paths to CONFIG_DIR so the D18 fallback works.
+        if [ ! -f "$$CONFIG_DIR/nginx/nginx.conf" ]; then
+          cp /defaults/nginx/nginx.conf.sample "$$CONFIG_DIR/nginx/nginx.conf"
+        fi
+        sed -i "s#/config/nginx#$$CONFIG_DIR/nginx#g; s#/config/keys#$$CONFIG_DIR/keys#g; s#/config/log#$$CONFIG_DIR/log#g" "$$CONFIG_DIR/nginx/nginx.conf"
+        # pid: the sample has "pid /run/nginx.pid;" but /run is
+        # not writable by uid 1000; point it at /tmp instead
+        # (run 5 of grav: "-g pid ..." duplicates the config's
+        # own pid line and nginx -t dies with "pid directive is
+        # duplicate"). The -g pid flag is dropped below.
+        sed -i "s#^pid .*#pid /tmp/nginx.pid;#" "$$CONFIG_DIR/nginx/nginx.conf"
+        # worker_processes.conf is included by the sample
+        # nginx.conf but has no sample of its own; write a
+        # default if it is missing (Phase D verifies this).
+        if [ ! -f "$$CONFIG_DIR/nginx/worker_processes.conf" ]; then
+          printf 'worker_processes auto;\n' > "$$CONFIG_DIR/nginx/worker_processes.conf"
+        fi
+        # resolver.conf (stock init-nginx, simplified: the
+        # tail of the stock script was not read, Phase D
+        # checks the exact stock wording).
+        touch "$$CONFIG_DIR/nginx/resolver.conf"
+        if ! grep -q resolver "$$CONFIG_DIR/nginx/resolver.conf"; then
+          # IPv4 nameservers only: nginx parses an unbracketed
+          # IPv6 address in "resolver" as host:port and fails
+          # with "invalid port" (grav run 4: the VM's
+          # resolv.conf carries fd8b:4f84:7d32:99::1 next to
+          # 198.19.0.1). The real TOS resolv.conf is IPv4, so
+          # filtering keeps the stock behaviour there and the
+          # harness honest here.
+          RESOLVERRAW=$$(awk 'BEGIN{ORS=" "} $$1=="nameserver" && $$2 ~ /^[0-9.]+$$/ {print $$2}' /etc/resolv.conf)
+          if [ -n "$$RESOLVERRAW" ]; then
+            printf 'resolver %s valid=30s;\n' "$$RESOLVERRAW" >> "$$CONFIG_DIR/nginx/resolver.conf"
+          fi
+        fi
+        # Precreate log files (stock init-nginx).
+        touch "$$CONFIG_DIR/log/nginx/access.log" "$$CONFIG_DIR/log/nginx/error.log"
+        # Site conf (bridge-written): listen on BABYBUDDY_PORT
+        # only, HTTP. No 80/443, so no self-signed certificate
+        # is needed (unlike grav, which listens on 443 too).
+        cat > "$$CONFIG_DIR/nginx/site-confs/babybuddy.conf" <<EOF_CONF
+        server {
+            listen $$BABYBUDDY_PORT;
+            server_name _;
+            client_max_body_size 0;
+            location / {
+                proxy_pass http://127.0.0.1:$$GUNICORN_PORT;
+                proxy_set_header Host \$$http_host;
+                proxy_redirect off;
+            }
+            location ^~ /media/ {
+                root $$WWW_ROOT;
+            }
+            location ^~ /static/ {
+                root $$WWW_ROOT;
+            }
+            location ~ /\.ht {
+                deny all;
+            }
+        }
+        EOF_CONF
+        # Secret key (stock init-babybuddy-config): generate
+        # a random one when missing.
+        cd "$$WWW_ROOT" || exit 1
+        if [ ! -f "$$CONFIG_DIR/.secretkey" ]; then
+          echo "**** No secret key found, generating one ****"
+          python3 manage.py shell -c 'from django.core.management import utils; print(utils.get_random_secret_key())' | tail -n 1 | tr -d '\n' > "$$CONFIG_DIR/.secretkey"
+        fi
+        export DJANGO_SETTINGS_MODULE="babybuddy.settings.base"
+        export ALLOWED_HOSTS="$${ALLOWED_HOSTS:-*}"
+        export TIME_ZONE="$${TZ:-UTC}"
+        export DEBUG="$${DEBUG:-False}"
+        if [ -n "$${SECRET_KEY:-}" ]; then
+          export SECRET_KEY
+        else
+          SECRET_KEY="$$(cat "$$CONFIG_DIR/.secretkey")"
+          export SECRET_KEY
+        fi
+        # Migrate + create the cache table (stock
+        # init-babybuddy-config). The custom migrate command
+        # creates the admin/admin superuser on first boot.
+        python3 manage.py migrate --noinput
+        python3 manage.py createcachetable
+        # Admin password (this package): replace the
+        # well-known default admin/admin with a random
+        # password when it is still the default. Fail closed:
+        # if the replacement fails, the container exits
+        # instead of serving with the default password. A
+        # user-changed password is never touched.
+        ADMIN_STATE="$$(python3 manage.py shell -c "from django.contrib.auth import get_user_model; u = get_user_model().objects.get(username='admin'); print('default' if u.check_password('admin') else 'set')" 2>/dev/null | tail -n 1 | tr -d '\n')"
+        if [ "$$ADMIN_STATE" = "default" ]; then
+          echo "**** Admin password is still the default; generating a random one ****"
+          ADMIN_PASS="$$(head -c 24 /dev/urandom | base64 | tr -dc 'A-Za-z0-9' | head -c 20)"
+          if [ "$${#ADMIN_PASS}" -lt 12 ]; then
+            echo "failed to generate an admin password" >&2
+            exit 1
+          fi
+          printf '%s' "$$ADMIN_PASS" > "$$CONFIG_DIR/admin-password.txt"
+          chmod 600 "$$CONFIG_DIR/admin-password.txt"
+          ADMIN_PASS="$$ADMIN_PASS" python3 manage.py shell -c "import os; from django.contrib.auth import get_user_model; u = get_user_model().objects.get(username='admin'); u.set_password(os.environ['ADMIN_PASS']); u.save(); print('admin password set')"
+          echo "admin password generated into $$CONFIG_DIR/admin-password.txt (600)"
+        fi
+        # Start gunicorn in the background (stock
+        # svc-babybuddy/run flags), wait until it answers,
+        # then exec nginx in the foreground.
+        WORKER_TMP_DIR=/dev/shm
+        [ -w /dev/shm ] || WORKER_TMP_DIR=/tmp
+        gunicorn babybuddy.wsgi -b "127.0.0.1:$$GUNICORN_PORT" --log-level=info --worker-tmp-dir="$$WORKER_TMP_DIR" --log-file=- --workers=2 --threads=4 --worker-class=gthread &
+        GUNICORN_PID=$$!
+        i=0
+        while [ "$$i" -lt 60 ]; do
+          if nc -z 127.0.0.1 "$$GUNICORN_PORT" 2>/dev/null; then
+            break
+          fi
+          sleep 1
+          i=$$((i + 1))
+        done
+        if ! nc -z 127.0.0.1 "$$GUNICORN_PORT" 2>/dev/null; then
+          echo "gunicorn did not answer on 127.0.0.1:$$GUNICORN_PORT within 60s" >&2
+          kill "$$GUNICORN_PID" 2>/dev/null || true
+          exit 1
+        fi
+        # nginx prefix: the image's compiled prefix is
+        # /var/lib/nginx (mode 750 root), so uid 1000 cannot
+        # traverse it -- the brotli modules (relative
+        # load_module "modules/..." in /etc/nginx/modules/*.conf)
+        # fail dlopen with EACCES and the default error log
+        # cannot be opened. Use a /tmp prefix (grav pattern)
+        # and copy the readable .so files (/usr/lib/nginx/modules
+        # is 755) under it; the default error log then also
+        # lands under /tmp.
+        mkdir -p /tmp/nginx-prefix/modules /tmp/nginx-prefix/logs
+        cp /usr/lib/nginx/modules/*.so /tmp/nginx-prefix/modules/ 2>/dev/null || true
+        /usr/sbin/nginx -t -p /tmp/nginx-prefix -c "$$CONFIG_DIR/nginx/nginx.conf"
+        exec /usr/sbin/nginx -p /tmp/nginx-prefix -c "$$CONFIG_DIR/nginx/nginx.conf"
+        # WRAPPER-END
+    # Healthcheck: the image ships no HEALTHCHECK, so probe
+    # the login page (200, no login needed). Provisional: the
+    # boot check confirms /usr/bin/curl exists and measures
+    # the first start time (web-root copy + migration +
+    # gunicorn start-up), so start_period is 90s for now.
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fs http://127.0.0.1:8000/login/ || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 90s
+
+x-app-meta:
+  web:
+    port: 19741
+    protocol: http
